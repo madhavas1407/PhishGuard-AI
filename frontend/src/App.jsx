@@ -1,7 +1,11 @@
 import { useState, useMemo, useEffect, useCallback } from "react";
 import "./App.css";
 
-const API_URL = "http://127.0.0.1:8000";
+// Production Render Backend URL
+const API_URL = (
+  import.meta.env.VITE_API_URL ||
+  "https://phishguard-ai-t83y.onrender.com"
+).replace(/\/$/, "");
 
 function App() {
   const [url, setUrl] = useState("");
@@ -17,6 +21,7 @@ function App() {
   const [filter, setFilter] = useState("All");
 
   const [history, setHistory] = useState([]);
+
   const [stats, setStats] = useState({
     total_scans: 0,
     phishing_detected: 0,
@@ -27,83 +32,112 @@ function App() {
   const [backendStatus, setBackendStatus] = useState("Checking...");
   const [refreshing, setRefreshing] = useState(false);
 
-  // Convert database records into frontend format
-  const formatHistory = (records) => {
-    return records.map((item) => ({
-      ...item,
-      scannedAt: item.scanned_at
-        ? new Date(item.scanned_at + "Z").toLocaleString()
-        : "Unknown",
-    }));
-  };
+  // API response handler
+  async function apiRequest(endpoint, options = {}) {
+    const response = await fetch(`${API_URL}${endpoint}`, options);
 
-  // Load history from SQLite
-  const loadHistory = useCallback(async () => {
-    const response = await fetch(`${API_URL}/history`);
+    let data = {};
 
-    if (!response.ok) {
-      throw new Error("Unable to load scan history.");
+    try {
+      data = await response.json();
+    } catch {
+      throw new Error("Invalid response received from backend.");
     }
 
-    const data = await response.json();
+    if (!response.ok) {
+      throw new Error(
+        data.detail || data.message || "Backend request failed."
+      );
+    }
+
+    return data;
+  }
+
+  // Format database history
+  const formatHistory = (records) => {
+    return records.map((item) => {
+      let scannedAt = "Unknown";
+
+      if (item.scanned_at) {
+        const timestamp = item.scanned_at.endsWith("Z")
+          ? item.scanned_at
+          : `${item.scanned_at}Z`;
+
+        scannedAt = new Date(timestamp).toLocaleString();
+      }
+
+      return {
+        ...item,
+        scannedAt,
+      };
+    });
+  };
+
+  // Load history
+  const loadHistory = useCallback(async () => {
+    const data = await apiRequest("/history");
 
     setHistory(formatHistory(data.history || []));
   }, []);
 
-  // Load dashboard statistics from SQLite
+  // Load statistics
   const loadStats = useCallback(async () => {
-    const response = await fetch(`${API_URL}/stats`);
+    const data = await apiRequest("/stats");
 
-    if (!response.ok) {
-      throw new Error("Unable to load dashboard statistics.");
-    }
-
-    const data = await response.json();
-
-    setStats(data);
+    setStats({
+      total_scans: Number(data.total_scans || 0),
+      phishing_detected: Number(data.phishing_detected || 0),
+      legitimate_urls: Number(data.legitimate_urls || 0),
+      phishing_share: Number(data.phishing_share || 0),
+    });
   }, []);
 
   // Check backend connection
   const checkBackend = useCallback(async () => {
     try {
-      const response = await fetch(`${API_URL}/health`);
-
-      if (!response.ok) {
-        throw new Error("Backend unavailable");
-      }
-
+      await apiRequest("/health");
       setBackendStatus("Connected");
+      return true;
     } catch {
       setBackendStatus("Disconnected");
+      return false;
     }
   }, []);
 
-  // Refresh all backend data
+  // Refresh dashboard
   const refreshData = useCallback(async () => {
     setRefreshing(true);
+    setError("");
 
     try {
+      const connected = await checkBackend();
+
+      if (!connected) {
+        throw new Error("Backend is not responding. Please try again.");
+      }
+
       await Promise.all([
         loadHistory(),
         loadStats(),
-        checkBackend(),
       ]);
     } catch (err) {
-      setError(err.message || "Unable to refresh data.");
+      setError(err.message);
       setBackendStatus("Disconnected");
     } finally {
       setRefreshing(false);
     }
   }, [loadHistory, loadStats, checkBackend]);
 
-  // Initial data loading
+  // Initial loading
   useEffect(() => {
     refreshData();
   }, [refreshData]);
 
-  // URL Scan
+  // Scan URL using ML model
   async function scanURL() {
-    if (!url.trim()) {
+    const enteredURL = url.trim();
+
+    if (!enteredURL) {
       setError("Please enter a URL first.");
       return;
     }
@@ -114,68 +148,54 @@ function App() {
     setFeatures(null);
 
     try {
-      // ML Prediction API
-      const response = await fetch(`${API_URL}/predict-ml`, {
+      const data = await apiRequest("/predict-ml", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
-          url: url.trim(),
+          url: enteredURL,
         }),
       });
 
-      const data = await response.json();
-
-      if (!response.ok) {
-        throw new Error(
-          data.detail || "URL scanning failed."
-        );
-      }
-
       setResult(data);
+      setBackendStatus("Connected");
 
-      // Extract URL Features
+      // Extract URL features
       try {
-        const featureResponse = await fetch(
-          `${API_URL}/extract-features`,
-          {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-            },
-            body: JSON.stringify({
-              url: url.trim(),
-            }),
-          }
-        );
+        const featureData = await apiRequest("/extract-features", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            url: enteredURL,
+          }),
+        });
 
-        if (featureResponse.ok) {
-          const featureData = await featureResponse.json();
-          setFeatures(featureData.features);
-        }
+        setFeatures(featureData.features || null);
       } catch {
         setFeatures(null);
       }
 
-      // Reload actual database records and statistics
+      // Reload history and statistics
       await Promise.all([
         loadHistory(),
         loadStats(),
       ]);
 
-      setBackendStatus("Connected");
-
     } catch (err) {
       setError(
-        err.message || "Cannot connect to backend."
+        err.message || "Unable to connect to the backend."
       );
+
+      setBackendStatus("Disconnected");
     } finally {
       setLoading(false);
     }
   }
 
-  // Risk Level
+  // Risk level
   function getRiskLevel(probability) {
     if (probability >= 60) return "High Risk";
     if (probability >= 30) return "Medium Risk";
@@ -188,62 +208,50 @@ function App() {
     return "low-risk";
   }
 
-  // Database Statistics
+  // Statistics
   const totalScans = stats.total_scans;
   const phishingCount = stats.phishing_detected;
   const legitimateCount = stats.legitimate_urls;
   const detectionRate = stats.phishing_share;
 
-  // Search and Filter
+  // Search and filter history
   const filteredHistory = useMemo(() => {
     return history.filter((item) => {
-      const matchesSearch = item.url
+      const matchesSearch = String(item.url || "")
         .toLowerCase()
         .includes(search.toLowerCase());
 
       const matchesFilter =
-        filter === "All" ||
-        item.prediction === filter;
+        filter === "All" || item.prediction === filter;
 
       return matchesSearch && matchesFilter;
     });
   }, [history, search, filter]);
 
-  // Clear History from SQLite Database
+  // Clear history
   async function clearHistory() {
-    if (
-      !window.confirm(
-        "Are you sure you want to delete all scan history?"
-      )
-    ) {
-      return;
-    }
+    const confirmed = window.confirm(
+      "Are you sure you want to delete all scan history?"
+    );
+
+    if (!confirmed) return;
 
     try {
-      const response = await fetch(`${API_URL}/history`, {
+      await apiRequest("/history", {
         method: "DELETE",
       });
-
-      const data = await response.json();
-
-      if (!response.ok) {
-        throw new Error(
-          data.detail || "Unable to clear history."
-        );
-      }
 
       setHistory([]);
 
       await loadStats();
 
       alert("Scan history deleted successfully!");
-
     } catch (err) {
       alert(err.message || "Unable to clear history.");
     }
   }
 
-  // CSV Export
+  // Export history as CSV
   function exportCSV() {
     if (history.length === 0) {
       alert("No scan history available.");
@@ -260,19 +268,15 @@ function App() {
     const rows = history.map((item) => [
       item.url,
       item.prediction,
-      item.phishing_probability + "%",
+      `${item.phishing_probability}%`,
       item.scannedAt,
     ]);
 
-    const csvContent = [
-      headers,
-      ...rows,
-    ]
+    const csvContent = [headers, ...rows]
       .map((row) =>
         row
-          .map(
-            (value) =>
-              `"${String(value).replace(/"/g, '""')}"`
+          .map((value) =>
+            `"${String(value ?? "").replace(/"/g, '""')}"`
           )
           .join(",")
       )
@@ -283,13 +287,15 @@ function App() {
       { type: "text/csv;charset=utf-8;" }
     );
 
-    const link = document.createElement("a");
     const downloadURL = URL.createObjectURL(blob);
+    const link = document.createElement("a");
 
     link.href = downloadURL;
     link.download = "PhishGuard_Scan_History.csv";
 
+    document.body.appendChild(link);
     link.click();
+    link.remove();
 
     URL.revokeObjectURL(downloadURL);
   }
@@ -336,6 +342,7 @@ function App() {
         </div>
 
         <div className="sidebar-bottom">
+
           <span
             className="status-dot"
             style={{
@@ -346,11 +353,12 @@ function App() {
                   ? "#ef4444"
                   : "#eab308",
             }}
-          ></span>
+          />
 
           Backend API
 
           <strong>{backendStatus}</strong>
+
         </div>
 
       </aside>
@@ -360,6 +368,7 @@ function App() {
       <main className="content">
 
         <header className="topbar">
+
           <div>
             <h2>{activePage}</h2>
             <p>AI-Powered Phishing Detection Platform</p>
@@ -367,21 +376,24 @@ function App() {
 
           <div className="profile">
             <span>🛡️</span>
+
             <div>
               <strong>PhishGuard AI</strong>
               <small>Security Dashboard</small>
             </div>
           </div>
+
         </header>
 
         {/* DASHBOARD */}
 
         {activePage === "Dashboard" && (
-
           <>
 
             <section className="welcome">
+
               <div>
+
                 <span className="tag">
                   SMART URL PROTECTION
                 </span>
@@ -403,11 +415,13 @@ function App() {
                 >
                   Start URL Scan →
                 </button>
+
               </div>
 
               <div className="welcome-icon">
                 🛡️
               </div>
+
             </section>
 
             {/* STATISTICS */}
@@ -464,9 +478,11 @@ function App() {
               </div>
 
               {history.length === 0 ? (
+
                 <p className="empty">
                   No scans available. Start scanning a URL.
                 </p>
+
               ) : (
 
                 history.slice(0, 5).map((item) => (
@@ -482,6 +498,7 @@ function App() {
                     </div>
 
                     <div>
+
                       <span
                         className={
                           item.prediction === "Phishing"
@@ -495,6 +512,7 @@ function App() {
                       <small>
                         {item.phishing_probability}% probability
                       </small>
+
                     </div>
 
                   </div>
@@ -505,7 +523,7 @@ function App() {
 
             </section>
 
-            {/* FEATURE CARDS */}
+            {/* FEATURES */}
 
             <section className="feature-grid">
 
@@ -536,17 +554,20 @@ function App() {
             </section>
 
             <div style={{ textAlign: "right", marginTop: "15px" }}>
+
               <button
                 className="text-button"
                 onClick={refreshData}
                 disabled={refreshing}
               >
-                {refreshing ? "Refreshing..." : "↻ Refresh Dashboard"}
+                {refreshing
+                  ? "Refreshing..."
+                  : "↻ Refresh Dashboard"}
               </button>
+
             </div>
 
           </>
-
         )}
 
         {/* SCANNER PAGE */}
@@ -556,11 +577,15 @@ function App() {
           <section className="panel scanner-panel">
 
             <div className="section-heading">
+
               <span>🔍 URL SECURITY SCANNER</span>
+
               <h1>Analyze a Website URL</h1>
+
               <p>
                 Enter a URL to check its predicted phishing probability.
               </p>
+
             </div>
 
             <div className="scan-input">
@@ -592,13 +617,17 @@ function App() {
             )}
 
             {loading && (
+
               <div className="loading-box">
-                <div className="spinner"></div>
-                <p>Analyzing URL using Machine Learning...</p>
+                <div className="spinner" />
+                <p>
+                  Analyzing URL using Machine Learning...
+                </p>
               </div>
+
             )}
 
-            {/* RESULTS */}
+            {/* SCAN RESULTS */}
 
             {result && (
 
@@ -622,11 +651,11 @@ function App() {
 
                   <span
                     className={`badge ${getRiskClass(
-                      result.phishing_probability
+                      Number(result.phishing_probability)
                     )}`}
                   >
                     {getRiskLevel(
-                      result.phishing_probability
+                      Number(result.phishing_probability)
                     )}
                   </span>
 
@@ -635,28 +664,32 @@ function App() {
                 <div className="probability-section">
 
                   <div className="probability-heading">
+
                     <span>Phishing Probability</span>
 
                     <strong>
                       {result.phishing_probability}%
                     </strong>
+
                   </div>
 
                   <div className="risk-meter">
+
                     <div
                       className={`risk-fill ${getRiskClass(
-                        result.phishing_probability
+                        Number(result.phishing_probability)
                       )}`}
                       style={{
                         width: `${Math.min(
                           100,
                           Math.max(
                             0,
-                            result.phishing_probability
+                            Number(result.phishing_probability) || 0
                           )
                         )}%`,
                       }}
-                    ></div>
+                    />
+
                   </div>
 
                   <div className="risk-scale">
@@ -699,9 +732,11 @@ function App() {
                   <h2>URL Feature Analysis</h2>
 
                   {!features ? (
+
                     <p className="empty">
                       Feature analysis is unavailable.
                     </p>
+
                   ) : (
 
                     <div className="feature-table">
@@ -713,11 +748,13 @@ function App() {
                             className="feature-row"
                             key={key}
                           >
+
                             <span>
                               {key.replaceAll("_", " ")}
                             </span>
 
                             <strong>{String(value)}</strong>
+
                           </div>
 
                         )
@@ -744,6 +781,7 @@ function App() {
           <section className="panel">
 
             <div className="panel-heading history-heading">
+
               <div>
                 <h2>Scan History</h2>
                 <p>Manage your previous URL scans.</p>
@@ -766,9 +804,10 @@ function App() {
                 </button>
 
               </div>
+
             </div>
 
-            {/* SEARCH */}
+            {/* SEARCH AND FILTER */}
 
             <div className="history-controls">
 
@@ -783,14 +822,16 @@ function App() {
                 value={filter}
                 onChange={(e) => setFilter(e.target.value)}
               >
+
                 <option value="All">All Results</option>
                 <option value="Phishing">Phishing</option>
                 <option value="Legitimate">Legitimate</option>
+
               </select>
 
             </div>
 
-            {/* HISTORY LIST */}
+            {/* HISTORY TABLE */}
 
             {filteredHistory.length === 0 ? (
 
@@ -824,6 +865,7 @@ function App() {
                         </td>
 
                         <td>
+
                           <span
                             className={
                               item.prediction === "Phishing"
@@ -833,6 +875,7 @@ function App() {
                           >
                             {item.prediction}
                           </span>
+
                         </td>
 
                         <td>
@@ -864,12 +907,15 @@ function App() {
         {/* FOOTER */}
 
         <footer className="footer">
+
           <p>
             PhishGuard AI © 2026 | AI-Powered Phishing Detection
           </p>
+
           <small>
             Experimental ML predictions are not guarantees of website safety.
           </small>
+
         </footer>
 
       </main>
