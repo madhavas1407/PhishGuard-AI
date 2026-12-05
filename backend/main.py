@@ -1,15 +1,17 @@
+import os
+from pathlib import Path
+
+import joblib
+import pandas as pd
+
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, HttpUrl
 
-from pathlib import Path
-import joblib
-import pandas as pd
+from backend.scanner import analyze_url
+from backend.feature_extractor import extract_features
 
-from scanner import analyze_url
-from feature_extractor import extract_features
-
-from database import (
+from backend.database import (
     initialize_database,
     save_scan,
     get_history,
@@ -18,6 +20,10 @@ from database import (
 )
 
 
+# --------------------------------------------------
+# APPLICATION CONFIGURATION
+# --------------------------------------------------
+
 app = FastAPI(
     title="PhishGuard AI",
     description="AI-Powered Phishing URL Detection Platform",
@@ -25,40 +31,76 @@ app = FastAPI(
 )
 
 
-# CORS Configuration
+# --------------------------------------------------
+# CORS CONFIGURATION
+# --------------------------------------------------
+
+frontend_urls = os.getenv("FRONTEND_URL", "")
+
+allowed_origins = [
+    "http://localhost:5173"
+]
+
+if frontend_urls:
+    allowed_origins.extend(
+        url.strip()
+        for url in frontend_urls.split(",")
+        if url.strip()
+    )
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=allowed_origins,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "DELETE"],
+    allow_headers=["Content-Type"]
 )
 
 
-# Load ML Model
+# --------------------------------------------------
+# LOAD MACHINE LEARNING MODEL
+# --------------------------------------------------
+
 PROJECT_DIR = Path(__file__).resolve().parent.parent
+
 MODEL_PATH = PROJECT_DIR / "ml" / "phishing_model.pkl"
+
+if not MODEL_PATH.exists():
+    raise FileNotFoundError(
+        f"ML model not found: {MODEL_PATH}"
+    )
 
 model_bundle = joblib.load(MODEL_PATH)
 
 model = model_bundle["model"]
+
 feature_names = model_bundle["feature_names"]
 
 
-# Database initialization
+# --------------------------------------------------
+# DATABASE INITIALIZATION
+# --------------------------------------------------
+
 @app.on_event("startup")
 def startup_event():
     initialize_database()
 
 
-# Request Model
+# --------------------------------------------------
+# REQUEST MODEL
+# --------------------------------------------------
+
 class URLRequest(BaseModel):
     url: HttpUrl
 
 
-# Home API
+# --------------------------------------------------
+# HOME API
+# --------------------------------------------------
+
 @app.get("/")
 def home():
+
     return {
         "project": "PhishGuard AI",
         "message": "Welcome to PhishGuard AI!",
@@ -66,9 +108,13 @@ def home():
     }
 
 
-# Health API
+# --------------------------------------------------
+# HEALTH CHECK API
+# --------------------------------------------------
+
 @app.get("/health")
 def health():
+
     return {
         "status": "healthy",
         "application": "PhishGuard AI",
@@ -77,27 +123,37 @@ def health():
     }
 
 
-# Basic URL Scanner
+# --------------------------------------------------
+# BASIC URL SCANNER
+# --------------------------------------------------
+
 @app.post("/scan-url")
 def scan_url(request: URLRequest):
+
     url = str(request.url)
 
     try:
         return analyze_url(url)
 
     except Exception as error:
+
         raise HTTPException(
             status_code=500,
-            detail=str(error)
+            detail=f"URL scanning failed: {str(error)}"
         )
 
 
-# URL Feature Extraction
+# --------------------------------------------------
+# URL FEATURE EXTRACTION
+# --------------------------------------------------
+
 @app.post("/extract-features")
 def extract_url_features(request: URLRequest):
+
     url = str(request.url)
 
     try:
+
         features = extract_features(url)
 
         return {
@@ -106,21 +162,28 @@ def extract_url_features(request: URLRequest):
         }
 
     except Exception as error:
+
         raise HTTPException(
             status_code=500,
-            detail=str(error)
+            detail=f"Feature extraction failed: {str(error)}"
         )
 
 
-# Machine Learning Prediction
+# --------------------------------------------------
+# MACHINE LEARNING PREDICTION
+# --------------------------------------------------
+
 @app.post("/predict-ml")
 def predict_ml(request: URLRequest):
 
     url = str(request.url)
 
     try:
+
+        # Extract URL features
         features = extract_features(url)
 
+        # Prepare model input
         input_data = pd.DataFrame(
             [features]
         ).reindex(
@@ -128,27 +191,36 @@ def predict_ml(request: URLRequest):
             fill_value=0
         )
 
+        # Predict URL classification
         prediction = int(
             model.predict(input_data)[0]
         )
 
-        probabilities = model.predict_proba(input_data)[0]
+        # Calculate phishing probability
+        probabilities = model.predict_proba(
+            input_data
+        )[0]
 
-        phishing_index = list(model.classes_).index(1)
+        phishing_index = list(
+            model.classes_
+        ).index(1)
 
         phishing_probability = float(
             probabilities[phishing_index]
         )
 
         probability_percent = round(
-            phishing_probability * 100, 2
+            phishing_probability * 100,
+            2
         )
 
         prediction_label = (
-            "Phishing" if prediction == 1 else "Legitimate"
+            "Phishing"
+            if prediction == 1
+            else "Legitimate"
         )
 
-        # Save scan to SQLite database
+        # Save prediction in database
         save_scan(
             url,
             prediction_label,
@@ -167,44 +239,62 @@ def predict_ml(request: URLRequest):
         }
 
     except Exception as error:
+
         raise HTTPException(
             status_code=500,
             detail=f"Prediction failed: {str(error)}"
         )
 
 
-# Get Scan History
+# --------------------------------------------------
+# SCAN HISTORY API
+# --------------------------------------------------
+
 @app.get("/history")
 def scan_history():
+
     try:
+
         return {
             "history": get_history()
         }
 
     except Exception as error:
+
         raise HTTPException(
             status_code=500,
-            detail=str(error)
+            detail=f"History retrieval failed: {str(error)}"
         )
 
 
-# Dashboard Statistics
+# --------------------------------------------------
+# DASHBOARD STATISTICS API
+# --------------------------------------------------
+
 @app.get("/stats")
 def dashboard_statistics():
+
     try:
+
         return get_statistics()
 
     except Exception as error:
+
         raise HTTPException(
             status_code=500,
-            detail=str(error)
+            detail=f"Statistics retrieval failed: {str(error)}"
         )
 
 
-# Delete Scan History
+# --------------------------------------------------
+# DELETE SCAN HISTORY API
+# --------------------------------------------------
+
 @app.delete("/history")
 def clear_scan_history():
+
     try:
+
         delete_history()
 
         return {
@@ -212,7 +302,8 @@ def clear_scan_history():
         }
 
     except Exception as error:
+
         raise HTTPException(
             status_code=500,
-            detail=str(error)
+            detail=f"History deletion failed: {str(error)}"
         )
