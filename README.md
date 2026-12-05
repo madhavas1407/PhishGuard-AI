@@ -4,6 +4,11 @@
 
 PhishGuard AI is a machine-learning-based cybersecurity platform that analyzes website URLs and identifies potential phishing threats. It combines a Random Forest machine learning model with a rule-based security scanner to help users evaluate suspicious URLs.
 
+## 🚀 Live Demo
+
+[Open PhishGuard AI](https://phishguard-ai-frontend-tgxd.onrender.com)
+
+
 ## 🚀 Features
 
 - **AI-Based URL Detection:** Classifies URLs as Legitimate or Phishing using a trained Random Forest model.
